@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { initializeAgentExecutorWithOptions } from 'langchain/agents';
+import { ChatGoogleGenerativeAI } from '@langchain/google-genai';
 
 declare const process: {
   env: Record<string, string | undefined>;
@@ -41,67 +41,119 @@ function isAuthenticationFailure(error: unknown): boolean {
     status?: unknown;
     code?: unknown;
     error?: { code?: unknown };
+    message?: unknown;
   };
 
-  return candidate.status === 401 || candidate.code === 'invalid_api_key' || candidate.error?.code === 'invalid_api_key';
+  const message = typeof candidate.message === 'string' ? candidate.message.toLowerCase() : '';
+
+  return (
+    candidate.status === 401 ||
+    candidate.code === 'invalid_api_key' ||
+    candidate.error?.code === 'invalid_api_key' ||
+    message.includes('invalid api key') ||
+    message.includes('incorrect api key') ||
+    message.includes('api key') ||
+    message.includes('apikey')
+  );
+}
+
+function isUnsupportedModelFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+
+  const candidate = error as {
+    status?: unknown;
+    message?: unknown;
+  };
+
+  const message = typeof candidate.message === 'string' ? candidate.message.toLowerCase() : '';
+
+  return (
+    candidate.status === 404 ||
+    message.includes('model is not found') ||
+    message.includes('model is not supported') ||
+    (message.includes('model') && message.includes('not found')) ||
+    (message.includes('model') && message.includes('not supported'))
+  );
+}
+
+function formatModelResponseContent(content: unknown): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((part) => {
+        if (!part || typeof part !== 'object') {
+          return '';
+        }
+
+        const candidate = part as { text?: unknown };
+        return typeof candidate.text === 'string' ? candidate.text : '';
+      })
+      .filter(Boolean);
+
+    return parts.join(' ').trim();
+  }
+
+  return String(content);
 }
 
 export async function runAgent(prompt: string) {
-  const key = process.env.OPENAI_API_KEY;
+  const key = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
 
   // If there's no API key, run a lightweight local fallback so the CLI doesn't crash.
   if (!key) {
-    console.warn('WARNING: OPENAI_API_KEY not set. Running in mock fallback mode.');
+    console.warn('WARNING: GEMINI_API_KEY not set. Running in mock fallback mode.');
     return getFallbackResponse(prompt);
   }
 
   try {
-    // Lazy import the OpenAI LLM class to reduce top-level deprecation noise in some langchain versions.
-    // Try the newer scoped package first, fall back to the older path if needed.
-    let OpenAIClass: any;
-    try {
-      // @ts-ignore - dynamic import
-      const mod = await import('@langchain/openai');
-      OpenAIClass = (mod as any).OpenAI ?? mod;
-    } catch {
-      // @ts-ignore - dynamic import
-      const mod = await import('langchain/llms/openai');
-      OpenAIClass = (mod as any).OpenAI ?? (mod as any).default ?? mod;
+    if (/^[0-9+\-*/().\s]+$/.test(prompt.trim())) {
+      return safeEvalMath(prompt.trim());
     }
 
-    const llm = new OpenAIClass({ temperature: 0.2, openAIApiKey: key });
+    const modelCandidates = Array.from(
+      new Set([
+        process.env.GEMINI_MODEL,
+        'gemini-2.5-flash',
+        'gemini-2.0-flash',
+        'gemini-1.5-flash-latest',
+      ].filter((candidate): candidate is string => Boolean(candidate))),
+    );
 
-    // Create a simple calculator tool using DynamicTool if available, otherwise use a minimal Tool wrapper
-    let calcTool: any;
-    try {
-      // Dynamically load to support multiple langchain versions.
-      // @ts-ignore
-      const { DynamicTool: Dyn } = await import('langchain/tools');
-      calcTool = new Dyn({
-        name: 'calculator',
-        description: 'Evaluate simple math expressions. Input should be a math expression like "12 * (3 + 4)"',
-        func: async (input: string) => safeEvalMath(input || ''),
-      });
-    } catch {
-      // fallback: plain object in case older lib expects a different shape
-      calcTool = {
-        name: 'calculator',
-        description: 'Evaluate simple math expressions',
-        call: async (input: string) => safeEvalMath(input || ''),
-      };
+    let lastError: unknown;
+
+    for (const model of modelCandidates) {
+      try {
+        const llm = new ChatGoogleGenerativeAI({
+          apiKey: key,
+          model,
+          temperature: 0.2,
+        });
+
+        const result = await llm.invoke(prompt);
+        return formatModelResponseContent(result.content);
+      } catch (error) {
+        lastError = error;
+
+        if (isAuthenticationFailure(error)) {
+          console.warn('WARNING: GEMINI_API_KEY was rejected. Running in mock fallback mode.');
+          return getFallbackResponse(prompt);
+        }
+
+        if (!isUnsupportedModelFailure(error)) {
+          throw error;
+        }
+      }
     }
 
-    // Initialize an agent executor with the tool and LLM
-    const executor = await initializeAgentExecutorWithOptions([calcTool], llm, {
-      agentType: 'zero-shot-react-description',
-      maxIterations: 3,
-    });
-
-    const result = await executor.call({ input: prompt });
-    return result.output;
+    throw new Error(`Unable to use Gemini with the available model candidates: ${modelCandidates.join(', ')}${lastError ? `; last error: ${String(lastError)}` : ''}`);
   } catch (error) {
     if (isAuthenticationFailure(error)) {
-      console.warn('WARNING: OPENAI_API_KEY was rejected. Running in mock fallback mode.');
+      console.warn('WARNING: GEMINI_API_KEY was rejected. Running in mock fallback mode.');
       return getFallbackResponse(prompt);
     }
 
